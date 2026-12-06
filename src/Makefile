@@ -19,7 +19,7 @@ else
     LDFLAGS = -m elf_i386
 endif
 
-OBJS = boot.o ctxsw.o kernel.o serial.o string.o memory.o queue.o process.o scheduler.o
+OBJS = boot.o ctxsw.o interrupts_asm.o kernel.o serial.o string.o memory.o queue.o process.o scheduler.o interrupts.o
 
 all: kernel.elf
 

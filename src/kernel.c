@@ -6,84 +6,92 @@
 #include "queue.h"
 #include "process.h"
 #include "scheduler.h"
+#include "interrupts.h"
 
-#define MAX_INPUT 128
+#define MAX_INPUT         128
+#define WORKER_WORK_ITERS 8000000U
+#define HOG_WORK_ITERS    120000000U
 
-/* --- Demo Process Functions --- */
+/* Safe multi-part line printing without disabling interrupts */
+static void demo_print_step(const char* label, int step) {
+    int32_t pid = get_pid();
+    sched_defer(DEFER_START);
+    serial_puts(" ");
+    serial_puts(label);
+    serial_puts(" - PID ");
+    serial_put_int(pid);
+    serial_puts(" - prio ");
+    serial_put_int(get_proc_prio(pid));
+    serial_puts(" - step ");
+    serial_put_int(step);
+    serial_puts("\n");
+    sched_defer(DEFER_STOP);
+}
+
+static void cpu_busy_work(uint32_t iters) {
+    volatile uint32_t acc = 0;
+    uint32_t k;
+    for (k = 0; k < iters; k++) {
+        acc += (k & 0xFFU);
+    }
+    (void)acc;
+}
+
+/* --- Demo Process Functions (No manual sched_tick/yield: pure hardware preemption) --- */
 
 static void demo_worker_a(void) {
     int i;
     for (i = 1; i <= 4; i++) {
-        serial_puts(" worker_A - PID ");
-        serial_put_int(get_pid());
-        serial_puts(" - prio ");
-        serial_put_int(get_proc_prio(get_pid()));
-        serial_puts("- step ");
-        serial_put_int(i);
-        serial_puts("\n");
-        sched_tick();
+        cpu_busy_work(WORKER_WORK_ITERS);
+        demo_print_step("worker_A", i);
     }
+    sched_defer(DEFER_START);
     serial_puts(" worker_A finished.\n");
+    sched_defer(DEFER_STOP);
 }
 
 static void demo_worker_b(void) {
     int i;
     for (i = 1; i <= 4; i++) {
-        serial_puts(" worker_B - PID ");
-        serial_put_int(get_pid());
-        serial_puts(" - prio ");
-        serial_put_int(get_proc_prio(get_pid()));
-        serial_puts(" - step ");
-        serial_put_int(i);
-        serial_puts("\n");
-        sched_tick();
+        cpu_busy_work(WORKER_WORK_ITERS);
+        demo_print_step("worker_B", i);
     }
+    sched_defer(DEFER_START);
     serial_puts(" worker_B finished.\n");
+    sched_defer(DEFER_STOP);
 }
 
 static void demo_worker_c(void) {
     int i;
     for (i = 1; i <= 3; i++) {
-        serial_puts(" worker_C - PID ");
-        serial_put_int(get_pid());
-        serial_puts(" - prio ");
-        serial_put_int(get_proc_prio(get_pid()));
-        serial_puts(" - step ");
-        serial_put_int(i);
-        serial_puts("\n");
-        sched_tick();
+        cpu_busy_work(WORKER_WORK_ITERS);
+        demo_print_step("worker_C", i);
     }
+    sched_defer(DEFER_START);
     serial_puts(" worker_C finished.\n");
+    sched_defer(DEFER_STOP);
 }
 
 static void demo_hog_proc(void) {
     int i;
     for (i = 1; i <= 10; i++) {
-        serial_puts(" high_proc - PID ");
-        serial_put_int(get_pid());
-        serial_puts(" - prio ");
-        serial_put_int(get_proc_prio(get_pid()));
-        serial_puts(" - tick ");
-        serial_put_int(i);
-        serial_puts("\n");
-        sched_tick();
+        cpu_busy_work(HOG_WORK_ITERS);
+        demo_print_step("high_proc", i);
     }
+    sched_defer(DEFER_START);
     serial_puts(" high_proc finished.\n");
+    sched_defer(DEFER_STOP);
 }
 
 static void demo_low_proc(void) {
     int i;
     for (i = 1; i <= 3; i++) {
-        serial_puts(" low_proc - PID ");
-        serial_put_int(get_pid());
-        serial_puts(" - prio ");
-        serial_put_int(get_proc_prio(get_pid()));
-        serial_puts(" RUNNING! step ");
-        serial_put_int(i);
-        serial_puts("\n");
-        sched_tick();
+        cpu_busy_work(WORKER_WORK_ITERS);
+        demo_print_step("low_proc", i);
     }
+    sched_defer(DEFER_START);
     serial_puts(" low_proc finished.\n");
+    sched_defer(DEFER_STOP);
 }
 
 static int32_t ipc_receiver_pid = -1;
@@ -215,6 +223,7 @@ static void print_help(void) {
     serial_puts("\nAvailable kacchiOS Commands:\n");
     serial_puts("help          - Show this help message\n");
     serial_puts("ps            - Display process table\n");
+    serial_puts("ticks         - Show PIT hardware timer tick count\n");
     serial_puts("spawn         - Create a suspended background process\n");
     serial_puts("cleanup       - Reclaim TERMINATED process slots\n");
     serial_puts("quantum [n]   - Get or set scheduler time quantum\n");
@@ -231,6 +240,10 @@ static void handle_command(const char* cmd) {
         print_help();
     } else if (strcmp(cmd, "ps") == 0) {
         print_proc_table();
+    } else if (strcmp(cmd, "ticks") == 0) {
+        serial_puts("Timer ticks: ");
+        serial_put_uint(get_timer_ticks());
+        serial_puts("\n");
     } else if (strcmp(cmd, "spawn") == 0) {
         int32_t pid = create_proc(bg_dummy_task, DEFAULT_STK_SZ, 5, "bg_task");
         if (pid != SYSERR) {
@@ -299,9 +312,16 @@ void kmain(void) {
 
     /* Initialize hardware and OS subsystems */
     serial_init();
+    gdt_init();
+    idt_init();
+    pic_init();
     mem_init();
     proc_init();
     sched_init();
+    pit_init(PIT_FREQUENCY);
+
+    /* Enable maskable hardware interrupts once all subsystems are ready */
+    irq_enable_init();
 
     serial_puts("\n");
     serial_puts("================================================\n");
@@ -312,6 +332,7 @@ void kmain(void) {
 
     /* Null Process main shell loop */
     while (1) {
+        reclaim_terminated_stacks();
         serial_puts("kacchiOS> ");
         pos = 0;
 

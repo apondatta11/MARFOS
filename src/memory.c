@@ -1,6 +1,7 @@
 /* memory.c - Best-Fit Memory Manager with Block Splitting and Coalescing */
 #include "memory.h"
 #include "serial.h"
+#include "interrupts.h"
 
 /* Provided by link.ld at the end of the kernel image */
 extern uint32_t __kernel_end;
@@ -177,24 +178,38 @@ static int free_block(void* ptr, uint32_t expected_magic) {
 }
 
 void* heap_alloc(uint32_t size) {
-    return alloc_block(size, BLOCK_ALLOC_MAGIC);
+    uint32_t flags = irq_save();
+    void* ptr = alloc_block(size, BLOCK_ALLOC_MAGIC);
+    irq_restore(flags);
+    return ptr;
 }
 
 int heap_free(void* ptr) {
-    return free_block(ptr, BLOCK_ALLOC_MAGIC);
+    uint32_t flags = irq_save();
+    int res = free_block(ptr, BLOCK_ALLOC_MAGIC);
+    irq_restore(flags);
+    return res;
 }
 
 void* stack_alloc(uint32_t size) {
-    return alloc_block(size, BLOCK_STACK_MAGIC);
+    uint32_t flags = irq_save();
+    void* ptr = alloc_block(size, BLOCK_STACK_MAGIC);
+    irq_restore(flags);
+    return ptr;
 }
 
 int stack_free(void* stack_base) {
-    return free_block(stack_base, BLOCK_STACK_MAGIC);
+    uint32_t flags = irq_save();
+    int res = free_block(stack_base, BLOCK_STACK_MAGIC);
+    irq_restore(flags);
+    return res;
 }
 
 void mem_get_info(mem_info_t* info) {
     if (info != NULL) {
+        uint32_t flags = irq_save();
         *info = stats;
+        irq_restore(flags);
     }
 }
 

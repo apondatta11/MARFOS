@@ -5,7 +5,7 @@
 #include "types.h"
 
 #define DEFAULT_QUANTUM  3
-#define AGING_THRESHOLD  3
+#define AGING_THRESHOLD  100
 #define MAX_PRIORITY     100
 
 #define DEFER_START      1

@@ -29,7 +29,8 @@ typedef struct pcb {
     char      name[PROC_NAME_LEN];    /* Human-readable process name */
     int32_t   parent_pid;             /* Creator process ID */
     uint32_t  wait_ticks;             /* Ticks spent waiting in ready queue */
-    uint32_t  run_ticks;              /* Total ticks/turns executed */
+    uint32_t  dispatch_count;         /* Times dispatched onto CPU */
+    uint32_t  cpu_ticks;              /* Actual PIT timer ticks executed */
     uint32_t  msg;                    /* IPC message buffer */
     bool_t    has_msg;                /* TRUE if a message is pending */
 } pcb_t;
@@ -47,6 +48,7 @@ int32_t create_proc(void (*entry)(void), uint32_t stack_size, int32_t priority, 
 int     make_ready(int32_t pid, bool_t do_resched);
 int     kill_proc(int32_t pid);
 void    proc_exit(void);
+void    reclaim_terminated_stacks(void);
 void    cleanup_terminated(void);
 
 /* State transition & utility functions (Good-to-Have) */
@@ -63,5 +65,10 @@ void        print_proc_table(void);
 /* Inter-Process Communication (Bonus) */
 int      send_msg(int32_t pid, uint32_t msg);
 uint32_t recv_msg(void);
+
+/* Timed Delay / Delta List (Topic 14: RTC Management) */
+int      sleep_ms(uint32_t ms);
+int      sleep(uint32_t seconds);
+void     sleep_tick(void);
 
 #endif

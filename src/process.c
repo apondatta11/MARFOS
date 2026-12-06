@@ -2,6 +2,7 @@
 #include "process.h"
 #include "memory.h"
 #include "scheduler.h"
+#include "interrupts.h"
 #include "string.h"
 #include "serial.h"
 
@@ -44,9 +45,14 @@ static int32_t alloc_pid_slot(void) {
             return i;
         }
     }
-    /* Reuse TERMINATED slots if table is full */
+    /* Reuse TERMINATED slots only after safely reclaiming their stack */
     for (i = 1; i < MAX_PROCS; i++) {
-        if (proc_table[i].state == STATE_TERMINATED) {
+        if (proc_table[i].state == STATE_TERMINATED && i != current_pid) {
+            if (proc_table[i].stack_base != NULL) {
+                void* stk = proc_table[i].stack_base;
+                proc_table[i].stack_base = NULL;
+                stack_free(stk);
+            }
             proc_table[i].state = STATE_FREE;
             return i;
         }
@@ -55,6 +61,7 @@ static int32_t alloc_pid_slot(void) {
 }
 
 int32_t create_proc(void (*entry)(void), uint32_t stack_size, int32_t priority, const char* name) {
+    uint32_t flags;
     int32_t pid;
     void* stk_base;
     uint32_t* sp;
@@ -68,13 +75,16 @@ int32_t create_proc(void (*entry)(void), uint32_t stack_size, int32_t priority, 
         stack_size = DEFAULT_STK_SZ;
     }
 
+    flags = irq_save();
     pid = alloc_pid_slot();
     if (pid == SYSERR) {
+        irq_restore(flags);
         return SYSERR;
     }
 
     stk_base = stack_alloc(stack_size);
     if (stk_base == NULL) {
+        irq_restore(flags);
         return SYSERR;
     }
 
@@ -86,7 +96,7 @@ int32_t create_proc(void (*entry)(void), uint32_t stack_size, int32_t priority, 
     *(--sp) = (uint32_t)proc_exit;   /* Return address when entry() returns */
     *(--sp) = (uint32_t)entry;       /* Return address popped by ctxsw ret */
     *(--sp) = 0;                     /* Initial EBP */
-    *(--sp) = 0x00000002U;           /* Initial EFLAGS (IF=0, reserved bit 1=1) */
+    *(--sp) = 0x00000202U;           /* Initial EFLAGS (IF=1, reserved bit 1=1) */
     for (i = 0; i < 8; i++) {
         *(--sp) = 0;                 /* Initial pushal registers */
     }
@@ -102,22 +112,31 @@ int32_t create_proc(void (*entry)(void), uint32_t stack_size, int32_t priority, 
     pcb->name[PROC_NAME_LEN - 1] = '\0';
     pcb->parent_pid = current_pid;
     pcb->wait_ticks = 0;
-    pcb->run_ticks = 0;
+    pcb->dispatch_count = 0;
+    pcb->cpu_ticks = 0;
     pcb->msg = 0;
     pcb->has_msg = FALSE;
 
     active_procs++;
+    irq_restore(flags);
     return pid;
 }
 
 int make_ready(int32_t pid, bool_t do_resched) {
+    uint32_t flags;
     pcb_t* pcb;
 
     if (!is_valid_pid(pid) || pid == NULL_PID) {
         return SYSERR;
     }
 
+    flags = irq_save();
     pcb = &proc_table[pid];
+    if (pcb->state == STATE_FREE || pcb->state == STATE_TERMINATED || pcb->state == STATE_READY) {
+        irq_restore(flags);
+        return SYSERR;
+    }
+
     pcb->state = STATE_READY;
     pcb->wait_ticks = 0;
     queue_insert((int16_t)pid, READY_QUEUE, pcb->priority);
@@ -125,28 +144,29 @@ int make_ready(int32_t pid, bool_t do_resched) {
     if (do_resched) {
         schedule();
     }
+    irq_restore(flags);
     return OK;
 }
 
 int kill_proc(int32_t pid) {
+    uint32_t flags;
     pcb_t* pcb;
 
     if (pid <= NULL_PID || pid >= MAX_PROCS) {
         return SYSERR;
     }
 
+    flags = irq_save();
     pcb = &proc_table[pid];
     if (pcb->state == STATE_FREE || pcb->state == STATE_TERMINATED) {
+        irq_restore(flags);
         return SYSERR;
     }
 
     if (pcb->state == STATE_READY) {
         queue_remove((int16_t)pid);
-    }
-
-    if (pcb->stack_base != NULL) {
-        stack_free(pcb->stack_base);
-        pcb->stack_base = NULL;
+    } else if (pcb->state == STATE_SLEEPING) {
+        queue_remove_delta((int16_t)pid, SLEEP_QUEUE);
     }
 
     pcb->state = STATE_TERMINATED;
@@ -154,8 +174,15 @@ int kill_proc(int32_t pid) {
     active_procs--;
 
     if (pid == current_pid) {
+        /* Defer freeing current_pid's active stack until switched away in safe non-ISR context */
         schedule();
+    } else if (pcb->stack_base != NULL) {
+        void* stk = pcb->stack_base;
+        pcb->stack_base = NULL;
+        stack_free(stk);
     }
+
+    irq_restore(flags);
     return OK;
 }
 
@@ -163,23 +190,43 @@ void proc_exit(void) {
     kill_proc(current_pid);
 }
 
-void cleanup_terminated(void) {
+void reclaim_terminated_stacks(void) {
+    uint32_t flags = irq_save();
     int i;
     for (i = 1; i < MAX_PROCS; i++) {
-        if (proc_table[i].state == STATE_TERMINATED) {
+        if (proc_table[i].state == STATE_TERMINATED && i != current_pid && proc_table[i].stack_base != NULL) {
+            void* stk = proc_table[i].stack_base;
+            proc_table[i].stack_base = NULL;
+            stack_free(stk);
+        }
+    }
+    irq_restore(flags);
+}
+
+void cleanup_terminated(void) {
+    uint32_t flags = irq_save();
+    int i;
+    reclaim_terminated_stacks();
+    for (i = 1; i < MAX_PROCS; i++) {
+        if (proc_table[i].state == STATE_TERMINATED && proc_table[i].stack_base == NULL) {
             proc_table[i].state = STATE_FREE;
         }
     }
+    irq_restore(flags);
 }
 
 int suspend_proc(int32_t pid) {
+    uint32_t flags;
     pcb_t* pcb;
 
     if (pid <= NULL_PID || pid >= MAX_PROCS) {
         return SYSERR;
     }
+
+    flags = irq_save();
     pcb = &proc_table[pid];
     if (pcb->state != STATE_READY && pcb->state != STATE_CURRENT) {
+        irq_restore(flags);
         return SYSERR;
     }
 
@@ -190,17 +237,26 @@ int suspend_proc(int32_t pid) {
         pcb->state = STATE_SUSPENDED;
         schedule();
     }
+    irq_restore(flags);
     return OK;
 }
 
 int resume_proc(int32_t pid) {
+    uint32_t flags;
+    int res;
+
     if (pid <= NULL_PID || pid >= MAX_PROCS) {
         return SYSERR;
     }
+
+    flags = irq_save();
     if (proc_table[pid].state != STATE_SUSPENDED) {
+        irq_restore(flags);
         return SYSERR;
     }
-    return make_ready(pid, TRUE);
+    res = make_ready(pid, TRUE);
+    irq_restore(flags);
+    return res;
 }
 
 int32_t get_pid(void) {
@@ -229,6 +285,7 @@ int32_t get_proc_prio(int32_t pid) {
 }
 
 int32_t set_proc_prio(int32_t pid, int32_t new_prio) {
+    uint32_t flags;
     int32_t old_prio;
     pcb_t* pcb;
 
@@ -236,6 +293,7 @@ int32_t set_proc_prio(int32_t pid, int32_t new_prio) {
         return SYSERR;
     }
 
+    flags = irq_save();
     pcb = &proc_table[pid];
     old_prio = pcb->base_priority;
     pcb->base_priority = new_prio;
@@ -248,6 +306,7 @@ int32_t set_proc_prio(int32_t pid, int32_t new_prio) {
     } else if (pcb->state == STATE_CURRENT) {
         schedule();
     }
+    irq_restore(flags);
     return old_prio;
 }
 
@@ -285,8 +344,8 @@ static void print_spaces(int n) {
 
 void print_proc_table(void) {
     int i;
-    serial_puts("\nPID  NAME             STATE       PRIO(BASE)  RUN TICKS  WAIT TICKS\n");
-    serial_puts("-------------------------------------------------------------------\n");
+    serial_puts("\nPID  NAME             STATE       PRIO(BASE)  DISPATCH   CPU TICKS  WAIT TICKS\n");
+    serial_puts("------------------------------------------------------------------------------\n");
     for (i = 0; i < MAX_PROCS; i++) {
         pcb_t* p = &proc_table[i];
         int len;
@@ -313,8 +372,11 @@ void print_proc_table(void) {
         len = count_digits(p->priority) + count_digits(p->base_priority) + 2;
         print_spaces(12 - len);
 
-        serial_put_uint(p->run_ticks);
-        print_spaces(11 - count_digits((int32_t)p->run_ticks));
+        serial_put_uint(p->dispatch_count);
+        print_spaces(11 - count_digits((int32_t)p->dispatch_count));
+
+        serial_put_uint(p->cpu_ticks);
+        print_spaces(11 - count_digits((int32_t)p->cpu_ticks));
 
         serial_put_uint(p->wait_ticks);
         serial_puts("\n");
@@ -324,14 +386,17 @@ void print_proc_table(void) {
 
 /* IPC: Send a 32-bit message to target pid */
 int send_msg(int32_t pid, uint32_t msg) {
+    uint32_t flags;
     pcb_t* target;
 
     if (!is_valid_pid(pid) || pid == NULL_PID) {
         return SYSERR;
     }
 
+    flags = irq_save();
     target = &proc_table[pid];
-    if (target->state == STATE_TERMINATED || target->has_msg) {
+    if (target->state == STATE_FREE || target->state == STATE_TERMINATED || target->has_msg) {
+        irq_restore(flags);
         return SYSERR;
     }
 
@@ -341,20 +406,87 @@ int send_msg(int32_t pid, uint32_t msg) {
     if (target->state == STATE_WAITING) {
         make_ready(pid, TRUE);
     }
+    irq_restore(flags);
     return OK;
 }
 
-/* IPC: Receive a message (blocks in STATE_WAITING if none available) */
+/* IPC: Receive a message (blocks atomically in STATE_WAITING if none available) */
 uint32_t recv_msg(void) {
+    uint32_t flags = irq_save();
     pcb_t* self = &proc_table[current_pid];
     uint32_t msg;
 
-    if (!self->has_msg) {
+    while (!self->has_msg) {
         self->state = STATE_WAITING;
         schedule();
     }
 
     msg = self->msg;
     self->has_msg = FALSE;
+    irq_restore(flags);
     return msg;
+}
+
+/* Timed delay in milliseconds using relative-key delta list (Topic 14) */
+int sleep_ms(uint32_t ms) {
+    uint32_t flags;
+    uint32_t tick_ms;
+    uint32_t ticks;
+    pcb_t* self;
+
+    if (current_pid == NULL_PID) {
+        return SYSERR;
+    }
+    if (ms == 0U) {
+        yield();
+        return OK;
+    }
+
+    tick_ms = 1000U / PIT_FREQUENCY;
+    if (tick_ms == 0U) {
+        tick_ms = 1U;
+    }
+    ticks = (ms + tick_ms - 1U) / tick_ms;
+
+    flags = irq_save();
+    self = &proc_table[current_pid];
+    self->state = STATE_SLEEPING;
+    if (queue_insert_delta((int16_t)current_pid, SLEEP_QUEUE, (int32_t)ticks) != OK) {
+        self->state = STATE_CURRENT;
+        irq_restore(flags);
+        return SYSERR;
+    }
+    schedule();
+    irq_restore(flags);
+    return OK;
+}
+
+#define MAX_SLEEP_SECONDS (0xFFFFFFFFU / 1000U)
+
+int sleep(uint32_t seconds) {
+    if (seconds > MAX_SLEEP_SECONDS) {
+        return SYSERR;
+    }
+    return sleep_ms(seconds * 1000U);
+}
+
+/* Called on each hardware clock tick to decrement sleep delta list head */
+void sleep_tick(void) {
+    uint32_t flags = irq_save();
+
+    if (!queue_is_empty(SLEEP_QUEUE)) {
+        int16_t first = queue_first_id(SLEEP_QUEUE);
+        if (first != QUEUE_EMPTY) {
+            queue_tab[first].key--;
+        }
+
+        while (!queue_is_empty(SLEEP_QUEUE) && queue_first_key(SLEEP_QUEUE) <= 0) {
+            int16_t pid = queue_dequeue(SLEEP_QUEUE);
+            if (pid != QUEUE_EMPTY && proc_table[pid].state == STATE_SLEEPING) {
+                make_ready((int32_t)pid, FALSE);
+            }
+        }
+    }
+
+    irq_restore(flags);
 }
